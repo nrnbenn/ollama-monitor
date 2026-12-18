@@ -1,5 +1,7 @@
 import asyncio
+import os
 import re
+import httpx
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -225,5 +227,135 @@ async def tail_log_journald(server_id: str = "default"):
                     await broadcast({'type': 'request', 'server_id': server_id, 'data': req})
     except Exception as e:
         entry = _make_entry(f'[monitor] journalctl error: {e}', 'server', server_id)
+        log_lines.append(entry)
+        db.insert_log(entry)
+
+async def tail_log_docker(server_id: str = "default"):
+    """Read Ollama logs through the Docker Engine API."""
+    docker_url = os.getenv("DOCKER_API_URL", "http://docker-socket-proxy:2375").rstrip("/")
+    container = os.getenv("OLLAMA_DOCKER_CONTAINER", "ollama")
+
+    def process_line(text: str):
+        text = text.rstrip()
+        if not text:
+            return None
+
+        # Docker timestamps are prefixed when timestamps=true.
+        if re.match(r'^\d{4}-\d{2}-\d{2}T', text):
+            parts = text.split(" ", 1)
+            if len(parts) == 2:
+                text = parts[1]
+
+        if not text:
+            return None
+
+        label = _journald_label(text)
+        if _noisy(text, label):
+            return None
+
+        entry = _make_entry(text, label, server_id)
+        log_lines.append(entry)
+
+        if _should_persist_log(entry['text'], label):
+            db.insert_log(entry)
+
+        return entry, label, text
+
+    try:
+        async with httpx.AsyncClient(timeout=None) as client:
+            # Resolve the container name to its current Docker ID.
+            inspect = await client.get(
+                f"{docker_url}/containers/{container}/json"
+            )
+            inspect.raise_for_status()
+            container_info = inspect.json()
+            container_id = container_info["Id"]
+            is_tty = container_info.get("Config", {}).get("Tty", False)
+
+            # Follow the latest 100 lines, then continue streaming.
+            async with client.stream(
+                "GET",
+                f"{docker_url}/containers/{container_id}/logs",
+                params={
+                    "stdout": "true",
+                    "stderr": "true",
+                    "follow": "true",
+                    "tail": "100",
+                    "timestamps": "true",
+                },
+            ) as response:
+                response.raise_for_status()
+
+                buffer = b""
+                pending_line = ""
+
+                async for chunk in response.aiter_bytes():
+                    buffer += chunk
+
+                    if is_tty:
+                        # TTY containers return plain text, not multiplexed frames.
+                        payload = buffer
+                        buffer = b""
+                    else:
+                        # Docker multiplexed stream:
+                        # 1 byte stream type, 3 reserved bytes, 4 byte length.
+                        payload = b""
+                        while len(buffer) >= 8:
+                            frame_length = int.from_bytes(buffer[4:8], "big")
+                            if len(buffer) < 8 + frame_length:
+                                break
+                            payload += buffer[8:8 + frame_length]
+                            buffer = buffer[8 + frame_length:]
+
+                    if not payload:
+                        continue
+
+                    decoded = payload.decode("utf-8", errors="replace")
+                    pending_line += decoded
+
+                    lines = pending_line.split("\n")
+                    pending_line = lines.pop()
+
+                    for text in lines:
+                        result = process_line(text)
+                        if result is None:
+                            continue
+
+                        entry, label, text = result
+                        await broadcast({
+                            'type': 'log',
+                            'server_id': server_id,
+                            'data': entry,
+                        })
+
+                        if label == 'server':
+                            log_parser.update_timing_buffer(text, server_id)
+                            req = log_parser.parse_gin_request(text, server_id)
+                            if req is not None:
+                                recent_requests.append(req)
+                                db.insert_request(req)
+                                await broadcast({
+                                    'type': 'request',
+                                    'server_id': server_id,
+                                    'data': req,
+                                })
+
+                # Process any final incomplete line.
+                if pending_line:
+                    result = process_line(pending_line)
+                    if result is not None:
+                        entry, label, text = result
+                        await broadcast({
+                            'type': 'log',
+                            'server_id': server_id,
+                            'data': entry,
+                        })
+
+    except Exception as e:
+        entry = _make_entry(
+            f'[monitor] Docker log reader error: {e}',
+            'server',
+            server_id,
+        )
         log_lines.append(entry)
         db.insert_log(entry)
