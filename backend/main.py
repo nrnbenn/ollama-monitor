@@ -9,6 +9,7 @@ Ollama Monitor Backend - FastAPI server
 """
 
 import asyncio
+import os
 import platform
 
 from fastapi import FastAPI
@@ -16,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import database as db
 from config import LOG_PATHS, SERVERS
-from logs import _make_entry, tail_log_file, tail_log_journald
+from logs import _make_entry, tail_log_file, tail_log_journald, tail_log_docker
 from poller import poller
 from routers import auth, history, monitor, ws
 from state import _valid_tokens, log_lines, recent_requests
@@ -42,16 +43,25 @@ async def startup():
                           "level": entry.get("level", "info"),
                           "server_id": entry.get("server_id", "default")})
     asyncio.create_task(poller())
-    # Log files are local so we associate them with the first (local) server
+    # Associate local logs with the first configured Ollama server.
     local_server_id = SERVERS[0]["id"]
-    if LOG_PATHS:
+
+    if os.getenv("OLLAMA_DOCKER_LOGS", "false").lower() == "true":
+        asyncio.create_task(tail_log_docker(local_server_id))
+
+    elif LOG_PATHS:
         for log_path, label in LOG_PATHS:
             asyncio.create_task(tail_log_file(log_path, label, local_server_id))
+
     elif platform.system() == "Linux":
         asyncio.create_task(tail_log_journald(local_server_id))
+
     else:
-        entry = _make_entry("[monitor] No Ollama log files found. Set OLLAMA_APP_LOG or OLLAMA_SERVER_LOG.",
-                            "server", local_server_id)
+        entry = _make_entry(
+            "[monitor] No Ollama log files found. Set OLLAMA_APP_LOG or OLLAMA_SERVER_LOG.",
+            "server",
+            local_server_id,
+        )
         log_lines.append(entry)
         db.insert_log(entry)
 
