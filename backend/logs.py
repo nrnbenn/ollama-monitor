@@ -249,7 +249,7 @@ async def tail_log_docker(server_id: str = "default"):
         if not text:
             return None
 
-        label = _journald_label(text)
+        label = 'server'
         if _noisy(text, label):
             return None
 
